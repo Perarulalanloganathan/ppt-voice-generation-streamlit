@@ -16,7 +16,7 @@ PPTX_MIME = "application/vnd.openxmlformats-officedocument.presentationml.presen
 
 
 def _default_model() -> str:
-    return os.environ.get("GEMINI_MODEL", "gemini-2.5-flash-lite")
+    return os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
 
 def _load_secret_env_vars() -> None:
