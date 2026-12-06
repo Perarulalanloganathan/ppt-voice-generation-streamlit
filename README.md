@@ -42,7 +42,7 @@ You can also paste a Gemini API key into the app's settings panel instead of usi
 | Key | Default | Purpose |
 |---|---|---|
 | `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) | none | Required |
-| `GEMINI_MODEL` | `gemini-2.5-flash-lite` | Model used to write scripts. Model availability changes over time, so set a currently available Gemini model if this one is retired |
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Model used to write scripts. Model availability changes over time, so set a currently available Gemini model if this one is retired |
 | `GEMINI_INPUT_PRICE_PER_MILLION` / `GEMINI_OUTPUT_PRICE_PER_MILLION` | `0.10` / `0.40` | Used only for the on-screen cost estimate |
 | `PPT_AUDIO_EMBED_METHOD` | `auto` | Embedding strategy, see above |
 
