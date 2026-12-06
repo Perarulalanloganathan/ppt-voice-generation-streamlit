@@ -16,7 +16,7 @@ Usage:
 Requirements:
     Set GEMINI_API_KEY (or GOOGLE_API_KEY), for example in a .env file.
     Optional overrides:
-        GEMINI_MODEL (default: gemini-2.5-flash-lite)
+        GEMINI_MODEL (default: gemini-3.5-flash-lite)
         GEMINI_INPUT_PRICE_PER_MILLION (default: 0.10)
         GEMINI_OUTPUT_PRICE_PER_MILLION (default: 0.40)
         PPT_AUDIO_EMBED_METHOD (default: auto; values: auto|com|python-pptx|ooxml)
@@ -632,7 +632,7 @@ def main():
     print(f"  Output: {Path(output_path).name}")
     print(f"{'=' * 60}\n")
 
-    llm_model = os.environ.get('GEMINI_MODEL', 'gemini-2.5-flash-lite')
+    llm_model = os.environ.get('GEMINI_MODEL', 'gemini-3.5-flash-lite')
     print(f"Using Gemini model: {llm_model}")
 
     tmp_audio = tempfile.mkdtemp()
