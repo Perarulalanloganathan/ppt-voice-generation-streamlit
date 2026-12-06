@@ -537,11 +537,76 @@ def embed_audio_with_powerpoint(pptx_path: str, audio_paths: list[str], output_p
         pythoncom.CoUninitialize()
 
 
+def _add_autoplay_timing(slide, shape_id: int):
+    """
+    Make the media shape start automatically when the slide appears.
+    python-pptx only adds a click-to-play media object, so this inserts the same
+    "play automatically" timing node that PowerPoint writes itself and keeps any
+    animations the slide already has.
+    """
+    sld = slide._element
+    spid = str(shape_id)
+    xml = (
+        f'<p:par xmlns:p="{P_NS}"><p:cTn id="0" fill="hold">'
+        '<p:stCondLst><p:cond delay="indefinite"/>'
+        '<p:cond evt="onBegin" delay="0"><p:tn val="2"/></p:cond></p:stCondLst>'
+        '<p:childTnLst><p:par><p:cTn id="0" fill="hold"><p:stCondLst><p:cond delay="0"/></p:stCondLst>'
+        '<p:childTnLst><p:par><p:cTn id="0" presetID="1" presetClass="mediacall" presetSubtype="0" '
+        'fill="hold" nodeType="afterEffect"><p:stCondLst><p:cond delay="0"/></p:stCondLst>'
+        '<p:childTnLst><p:cmd type="call" cmd="playFrom(0.0)"><p:cBhvr>'
+        f'<p:cTn id="0" dur="1" fill="hold"/><p:tgtEl><p:spTgt spid="{spid}"/></p:tgtEl>'
+        '</p:cBhvr></p:cmd></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:par>'
+        '</p:childTnLst></p:cTn></p:par>'
+    )
+    auto_par = etree.fromstring(xml)
+
+    timing = sld.find(f'{{{P_NS}}}timing')
+    if timing is None:
+        timing = etree.SubElement(sld, f'{{{P_NS}}}timing')
+        tn_lst = etree.SubElement(timing, f'{{{P_NS}}}tnLst')
+        root_par = etree.SubElement(tn_lst, f'{{{P_NS}}}par')
+        root_ctn = etree.SubElement(root_par, f'{{{P_NS}}}cTn',
+                                    id='0', dur='indefinite', restart='never', nodeType='tmRoot')
+        etree.SubElement(root_ctn, f'{{{P_NS}}}childTnLst')
+
+    root_children = timing.find(f'.//{{{P_NS}}}cTn[@nodeType="tmRoot"]/{{{P_NS}}}childTnLst')
+    main_seq_children = timing.find(f'.//{{{P_NS}}}cTn[@nodeType="mainSeq"]/{{{P_NS}}}childTnLst')
+    if main_seq_children is None:
+        seq = etree.Element(f'{{{P_NS}}}seq', concurrent='1', nextAc='seek')
+        seq_ctn = etree.SubElement(seq, f'{{{P_NS}}}cTn', id='0', dur='indefinite', nodeType='mainSeq')
+        main_seq_children = etree.SubElement(seq_ctn, f'{{{P_NS}}}childTnLst')
+        prev = etree.SubElement(seq, f'{{{P_NS}}}prevCondLst')
+        prev_c = etree.SubElement(prev, f'{{{P_NS}}}cond', evt='onPrev', delay='0')
+        etree.SubElement(prev_c, f'{{{P_NS}}}tgtEl').append(etree.Element(f'{{{P_NS}}}sldTgt'))
+        nxt = etree.SubElement(seq, f'{{{P_NS}}}nextCondLst')
+        nxt_c = etree.SubElement(nxt, f'{{{P_NS}}}cond', evt='onNext', delay='0')
+        etree.SubElement(nxt_c, f'{{{P_NS}}}tgtEl').append(etree.Element(f'{{{P_NS}}}sldTgt'))
+        root_children.insert(0, seq)
+    main_seq_children.insert(0, auto_par)
+
+    # The media node must exist for the target shape and have a unique id.
+    for node in timing.iter(f'{{{P_NS}}}video', f'{{{P_NS}}}audio'):
+        tgt = node.find(f'.//{{{P_NS}}}spTgt')
+        if tgt is not None and tgt.get('spid') == spid:
+            break
+    else:
+        media = etree.SubElement(root_children, f'{{{P_NS}}}video')
+        cmedia = etree.SubElement(media, f'{{{P_NS}}}cMediaNode', vol='80000')
+        mctn = etree.SubElement(cmedia, f'{{{P_NS}}}cTn', id='0', fill='hold', display='0')
+        sc = etree.SubElement(mctn, f'{{{P_NS}}}stCondLst')
+        etree.SubElement(sc, f'{{{P_NS}}}cond', delay='indefinite')
+        tgt_el = etree.SubElement(cmedia, f'{{{P_NS}}}tgtEl')
+        etree.SubElement(tgt_el, f'{{{P_NS}}}spTgt', spid=spid)
+
+    # Renumber every timing node so ids are unique (document order).
+    for new_id, ctn in enumerate(timing.iter(f'{{{P_NS}}}cTn'), start=1):
+        ctn.set('id', str(new_id))
+
+
 def embed_audio_with_python_pptx(pptx_path: str, audio_paths: list[str], output_path: str):
     """
-    Embed audio via python-pptx media shapes.
-    This path is more compatibility-friendly than low-level OOXML editing, but
-    auto-play behavior depends on PowerPoint defaults.
+    Embed audio via python-pptx media shapes, then add PowerPoint's own
+    "play automatically" timing so each slide narrates itself when it opens.
     """
     print("Step 4: Embedding audio into PPTX (python-pptx)...")
     prs = Presentation(pptx_path)
@@ -555,15 +620,16 @@ def embed_audio_with_python_pptx(pptx_path: str, audio_paths: list[str], output_
 
         print(f"  Slide {i + 1}...")
         slide = prs.slides[i]
-        # Add a tiny media shape in a corner to keep it unobtrusive.
-        slide.shapes.add_movie(
+        # Tiny media shape parked just off the slide, started automatically.
+        movie = slide.shapes.add_movie(
             movie_file=audio_path,
-            left=Emu(0),
-            top=Emu(0),
+            left=Emu(-182880),
+            top=Emu(-182880),
             width=Emu(91440),
             height=Emu(91440),
             mime_type='audio/mpeg',
         )
+        _add_autoplay_timing(slide, movie.shape_id)
 
     prs.save(output_path)
     print(f"\n  Saved -> {output_path}")
