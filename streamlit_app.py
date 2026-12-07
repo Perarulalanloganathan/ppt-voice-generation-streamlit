@@ -251,7 +251,7 @@ def main() -> None:
             placeholder="Paste your Gemini key (AIza...)",
             help="Used only for this run. Leave empty to use app secrets.",
         )
-        audio_speed = st.slider("Audio speed", min_value=0.75, max_value=2.00, value=1.50, step=0.05)
+        audio_speed = st.slider("Audio speed", min_value=0.75, max_value=2.00, value=1.20, step=0.05)
         embed_method = st.selectbox("Embed method", options=["auto", "com", "python-pptx", "ooxml"], index=0)
 
     has_key = bool(gemini_api_key.strip()) or bool(os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"))
