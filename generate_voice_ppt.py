@@ -172,7 +172,7 @@ def _normalize_tts_text(text: str) -> str:
 
 def _get_audio_speed() -> float:
     """Get playback speed for generated narration audio."""
-    raw = os.environ.get('PPT_AUDIO_SPEED', '1.5').strip()
+    raw = os.environ.get('PPT_AUDIO_SPEED', '1.2').strip()
     try:
         speed = float(raw)
     except ValueError as exc:
