@@ -15,7 +15,7 @@ upload .pptx -> extract slide text -> Gemini writes a voiceover per slide
 | Extract | Reads the text of every slide | `python-pptx` |
 | Script | One short spoken script per slide, token usage and estimated cost shown | `google-genai` (Gemini) |
 | Speech | Text normalised for speech, rendered to MP3 | `gTTS` |
-| Speed | Tempo changed without altering pitch (default 1.5x, adjustable in the UI) | `ffmpeg` / `imageio-ffmpeg` |
+| Speed | Tempo changed without altering pitch (default 1.2x, adjustable in the UI) | `ffmpeg` / `imageio-ffmpeg` |
 | Embed | Audio attached to each slide with an autoplay timing node | `python-pptx`, with an OOXML fallback (`lxml`) |
 
 Audio embedding tries `python-pptx` first for portability on Linux and Streamlit Cloud, then falls back to editing the OOXML package directly. On Windows with PowerPoint installed, COM automation (`pywin32`) can be used instead. Choose a method with `PPT_AUDIO_EMBED_METHOD` (`auto`, `com`, `python-pptx`, `ooxml`).
@@ -58,4 +58,4 @@ You can also paste a Gemini API key into the app's settings panel instead of usi
 
 - Narration is generated from slide text only; images and charts are not described.
 - `gTTS` uses a free online text-to-speech service, so an internet connection is required and the voice cannot be changed.
-- Autoplay behaviour depends on the PowerPoint version; test the downloaded file in slideshow mode.
+- Narration starts automatically through PowerPoint’s own play-on-slide-open timing; it is checked in slideshow mode, so test the downloaded file there.
