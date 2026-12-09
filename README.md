@@ -12,9 +12,9 @@ upload .pptx -> extract slide text -> Gemini writes a voiceover per slide
 
 | Step | What happens | Library |
 |---|---|---|
-| Extract | Reads the text of every slide | `python-pptx` |
+| Extract | Reads text boxes, table cells, grouped shapes, chart titles and values, and speaker notes of every slide | `python-pptx` |
 | Script | One short spoken script per slide, token usage and estimated cost shown | `google-genai` (Gemini) |
-| Speech | Text normalised for speech, rendered to MP3 | `gTTS` |
+| Speech | Text normalised for speech, rendered to MP3 in the chosen language (English, Hindi, Tamil, Spanish, French, German and more) | `gTTS` |
 | Speed | Tempo changed without altering pitch (default 1.2x, adjustable in the UI) | `ffmpeg` / `imageio-ffmpeg` |
 | Embed | Audio attached to each slide with an autoplay timing node | `python-pptx`, with an OOXML fallback (`lxml`) |
 
@@ -45,6 +45,8 @@ You can also paste a Gemini API key into the app's settings panel instead of usi
 | `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Model used to write scripts. Model availability changes over time, so set a currently available Gemini model if this one is retired |
 | `GEMINI_INPUT_PRICE_PER_MILLION` / `GEMINI_OUTPUT_PRICE_PER_MILLION` | `0.10` / `0.40` | Used only for the on-screen cost estimate |
 | `PPT_AUDIO_EMBED_METHOD` | `auto` | Embedding strategy, see above |
+| `PPT_LANGUAGE` | `en` | Narration and speech language (`en`, `hi`, `ta`, `te`, `es`, `fr`, `de`, `pt`, `ja`, `ko`, `zh-CN`, `ar`) |
+| `PPT_AUDIO_SPEED` | `1.2` | Playback speed, 0.5 to 2.0 (anything else is rejected) |
 
 ## Files
 
@@ -56,6 +58,16 @@ You can also paste a Gemini API key into the app's settings panel instead of usi
 
 ## Limitations
 
-- Narration is generated from slide text only; images and charts are not described.
+- Narration comes from slide text, table cells, chart data and speaker notes. Pictures are not described, so a slide that holds only an image is skipped and listed in the run summary instead of receiving filler narration.
+- A slide that Gemini cannot narrate after retries is also left silent and reported; if every slide fails the run stops with an error.
 - `gTTS` uses a free online text-to-speech service, so an internet connection is required and the voice cannot be changed.
 - Narration starts automatically through PowerPoint’s own play-on-slide-open timing; it is checked in slideshow mode, so test the downloaded file there.
+
+## Tests
+
+```bash
+pip install pytest
+pytest
+```
+
+The tests run offline (no API key or ffmpeg): they build small decks with tables, groups, charts, pictures and notes, and check extraction, slide statuses, speed and language validation, and the Gemini retry and failure handling.

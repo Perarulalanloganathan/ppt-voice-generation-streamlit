@@ -20,14 +20,18 @@ Requirements:
         GEMINI_INPUT_PRICE_PER_MILLION (default: 0.10)
         GEMINI_OUTPUT_PRICE_PER_MILLION (default: 0.40)
         PPT_AUDIO_EMBED_METHOD (default: auto; values: auto|com|python-pptx|ooxml)
+        PPT_LANGUAGE (default: en; narration + speech language, e.g. hi, ta, es, fr, de, ja)
+        PPT_AUDIO_SPEED (default: 1.2; allowed 0.5-2.0)
     Install: pip install -r requirements.txt
     Optional on Windows (recommended for stable audio embedding): pip install pywin32
     Note: audio speed adjustment requires FFmpeg. This script auto-uses imageio-ffmpeg if system FFmpeg is missing.
 """
 
+import math
 import os
 import re
 import sys
+import time
 import shutil
 import subprocess
 from importlib import import_module
@@ -38,6 +42,7 @@ from typing import Any
 
 from lxml import etree
 from pptx import Presentation
+from pptx.enum.shapes import MSO_SHAPE_TYPE
 from pptx.util import Emu
 from gtts import gTTS
 from dotenv import load_dotenv
@@ -54,28 +59,134 @@ AUDIO_REL_TYPE = f'{R_NS}/audio'
 MEDIA_REL_TYPE = 'http://schemas.microsoft.com/office/2007/relationships/media'
 
 
-# ── Step 1: Extract slide texts ───────────────────────────────────────────────
-def extract_slide_texts(pptx_path: str) -> list[str]:
-    print("Step 1: Extracting slide text...")
+# ── Step 1: Extract slide content ─────────────────────────────────────────────
+# Slide statuses used throughout the pipeline.
+STATUS_GENERATED = 'generated'
+STATUS_EMPTY = 'skipped_empty'
+STATUS_VISUAL_ONLY = 'skipped_visual_only'
+STATUS_FAILED = 'failed'
+
+MAX_CHART_POINTS = 30
+
+
+def _iter_shapes(shapes):
+    """Yield every shape, descending into (nested) groups."""
+    for shape in shapes:
+        yield shape
+        if getattr(shape, 'shape_type', None) == MSO_SHAPE_TYPE.GROUP:
+            yield from _iter_shapes(shape.shapes)
+
+
+def _table_lines(shape) -> list[str]:
+    lines = []
+    for row in shape.table.rows:
+        cells = [c.text.strip().replace('\n', ' ') for c in row.cells]
+        if any(cells):
+            lines.append(' | '.join(cells))
+    return lines
+
+
+def _chart_lines(shape) -> list[str]:
+    """Title, categories and series values of a native chart (best effort)."""
+    lines = []
+    try:
+        chart = shape.chart
+        if chart.has_title and chart.chart_title.has_text_frame:
+            title = chart.chart_title.text_frame.text.strip()
+            if title:
+                lines.append(f"Chart: {title}")
+        for plot in chart.plots:
+            cats = [str(c) for c in plot.categories][:MAX_CHART_POINTS]
+            for series in plot.series:
+                vals = list(series.values)[:MAX_CHART_POINTS]
+                pairs = ', '.join(f"{c}: {v}" for c, v in zip(cats, vals))
+                lines.append(f"Series {series.name}: {pairs}" if pairs else f"Series {series.name}")
+    except Exception:
+        # Unreadable chart data must never break the whole run.
+        pass
+    return lines
+
+
+def analyze_slide(slide) -> dict:
+    """Return the text, speaker notes and visual-content counts of one slide."""
+    parts: list[str] = []
+    pictures = charts = tables = 0
+    for shape in _iter_shapes(slide.shapes):
+        if getattr(shape, 'has_text_frame', False) and shape.has_text_frame:
+            for para in shape.text_frame.paragraphs:
+                t = para.text.strip()
+                if t:
+                    parts.append(t)
+        if getattr(shape, 'has_table', False) and shape.has_table:
+            tables += 1
+            parts.extend(_table_lines(shape))
+        if getattr(shape, 'has_chart', False) and shape.has_chart:
+            charts += 1
+            parts.extend(_chart_lines(shape))
+        if shape.shape_type == MSO_SHAPE_TYPE.PICTURE:
+            pictures += 1
+
+    notes = ''
+    if getattr(slide, 'has_notes_slide', False) and slide.has_notes_slide:
+        notes = slide.notes_slide.notes_text_frame.text.strip()
+
+    text = '\n'.join(parts)
+    if notes:
+        text = (text + '\n' if text else '') + f"Speaker notes: {notes}"
+
+    if text.strip():
+        status = 'ready'
+    elif pictures or charts:
+        status = STATUS_VISUAL_ONLY
+    else:
+        status = STATUS_EMPTY
+    return {'text': text, 'notes': notes, 'pictures': pictures,
+            'charts': charts, 'tables': tables, 'status': status}
+
+
+def analyze_slides(pptx_path: str) -> list[dict]:
     prs = Presentation(pptx_path)
-    texts = []
-    for i, slide in enumerate(prs.slides):
-        parts = []
-        for shape in slide.shapes:
-            if shape.has_text_frame:
-                for para in shape.text_frame.paragraphs:
-                    t = para.text.strip()
-                    if t:
-                        parts.append(t)
-        text = '\n'.join(parts)
-        texts.append(text)
-        print(f"  Slide {i + 1}: {len(text)} chars")
-    print(f"  -> {len(texts)} slides found\n")
-    return texts
+    return [analyze_slide(slide) for slide in prs.slides]
+
+
+def extract_slide_texts(pptx_path: str) -> list[str]:
+    print("Step 1: Extracting slide content...")
+    analyses = analyze_slides(pptx_path)
+    for i, a in enumerate(analyses):
+        extra = f", {a['tables']} table(s)" if a['tables'] else ''
+        extra += f", {a['charts']} chart(s)" if a['charts'] else ''
+        extra += f", {a['pictures']} picture(s)" if a['pictures'] else ''
+        print(f"  Slide {i + 1}: {len(a['text'])} chars{extra} [{a['status']}]")
+    print(f"  -> {len(analyses)} slides found\n")
+    return [a['text'] for a in analyses]
 
 
 # ── Step 2: Generate voiceover scripts with Gemini ────────────────────────────
-def _build_prompt(slide_number: int, slide_text: str) -> str:
+LANGUAGES = {
+    'en': 'English', 'hi': 'Hindi', 'ta': 'Tamil', 'te': 'Telugu', 'es': 'Spanish',
+    'fr': 'French', 'de': 'German', 'pt': 'Portuguese', 'ja': 'Japanese',
+    'ko': 'Korean', 'zh-CN': 'Chinese (Simplified)', 'ar': 'Arabic',
+}
+
+
+def _get_language(language: str | None = None) -> str:
+    code = (language or os.environ.get('PPT_LANGUAGE', 'en')).strip() or 'en'
+    if code not in LANGUAGES:
+        raise ValueError(f"Unsupported language {code!r}. Choose one of: {', '.join(LANGUAGES)}")
+    return code
+
+
+def _clean_slide_text(text: str, max_chars: int = 7000) -> str:
+    """Drop page counters and cap very long slides."""
+    lines = [ln.strip() for ln in text.replace('\r', '\n').split('\n') if ln.strip()]
+    lines = [ln for ln in lines if not re.fullmatch(r'\d{1,3}', ln)]
+    out = re.sub(r'[ \t]+', ' ', '\n'.join(lines)).strip()
+    if len(out) > max_chars:
+        out = out[:max_chars].rstrip() + '\n[truncated]'
+    return out
+
+
+def _build_prompt(slide_number: int, slide_text: str, language: str = 'en') -> str:
     return (
         "You are a presentation narrator for business slides.\n"
         "Write narration that stays strictly grounded in the provided slide text.\n"
@@ -85,15 +196,41 @@ def _build_prompt(slide_number: int, slide_text: str) -> str:
         "3) Keep to 2-4 concise sentences.\n"
         "4) Sound natural and spoken, but do not add external facts.\n"
         "5) Do not start with 'This slide' or 'In this slide'.\n"
-        "6) If a detail is unclear, skip it instead of guessing.\n\n"
+        "6) If a detail is unclear, skip it instead of guessing.\n"
+        "7) Table rows are given as 'cell | cell'; read them as a table, not as symbols.\n"
+        f"8) Write the narration in {LANGUAGES[language]}.\n\n"
         f"Slide number: {slide_number}\n"
         f"Slide text:\n{slide_text}\n\n"
         "Narration:"
     )
 
 
-def generate_voiceovers(slide_texts: list[str], model: str, api_key: str | None = None) -> tuple[list[str], dict[str, float]]:
+def _call_gemini(client, model, prompt, config, attempts: int = 3) -> Any:
+    """Call Gemini, retrying transient failures and empty replies."""
+    last_exc: Exception | None = None
+    for attempt in range(attempts):
+        try:
+            resp = client.models.generate_content(model=model, contents=prompt, config=config)
+            if (getattr(resp, 'text', '') or '').strip():
+                return resp
+            last_exc = RuntimeError("Gemini returned an empty reply")
+        except Exception as exc:  # network, quota, 5xx
+            last_exc = exc
+        if attempt < attempts - 1:
+            time.sleep(2 ** attempt)
+    raise RuntimeError(str(last_exc))
+
+
+def generate_voiceovers(slide_texts: list[str], model: str, api_key: str | None = None,
+                        language: str | None = None) -> tuple[list[str], dict[str, float]]:
+    """Return one script per slide ('' when a slide has no script) plus token usage.
+
+    Slides without text are left empty and slides whose request still fails after
+    retries are left empty too; nothing is replaced by a fake 'Slide N.' script.
+    If every slide that needed a script fails, the run stops with an error.
+    """
     print("Step 2: Generating voiceover scripts (Gemini)...")
+    language = _get_language(language)
     api_key = (api_key or os.environ.get('GEMINI_API_KEY') or os.environ.get('GOOGLE_API_KEY') or '').strip()
     if not api_key:
         raise RuntimeError("Missing Gemini API key. Set GEMINI_API_KEY (or GOOGLE_API_KEY).")
@@ -105,9 +242,11 @@ def generate_voiceovers(slide_texts: list[str], model: str, api_key: str | None 
         raise RuntimeError("google-genai is not installed. Run: pip install google-genai") from exc
 
     client = genai.Client(api_key=api_key)
-    config = genai_types.GenerateContentConfig(temperature=0.2, top_p=0.9, max_output_tokens=220)
+    config = genai_types.GenerateContentConfig(temperature=0.2, top_p=0.9, max_output_tokens=400)
 
     voiceovers: list[str] = []
+    errors: list[str] = []
+    attempted = 0
     total_input_tokens = 0
     total_output_tokens = 0
     total_tokens = 0
@@ -117,12 +256,19 @@ def generate_voiceovers(slide_texts: list[str], model: str, api_key: str | None 
 
     for i, text in enumerate(slide_texts):
         if not text.strip():
-            voiceovers.append(f"Slide {i + 1}.")
-            print(f"  Slide {i + 1}: (empty — placeholder used)")
+            voiceovers.append('')
+            print(f"  Slide {i + 1}: no readable text, skipped")
             continue
 
+        attempted += 1
         print(f"  Slide {i + 1}...", end=" ", flush=True)
-        resp = client.models.generate_content(model=model, contents=_build_prompt(i + 1, text), config=config)
+        try:
+            resp = _call_gemini(client, model, _build_prompt(i + 1, _clean_slide_text(text), language), config)
+        except RuntimeError as exc:
+            voiceovers.append('')
+            errors.append(f"Slide {i + 1}: {exc}")
+            print(f"FAILED ({exc})")
+            continue
 
         usage = getattr(resp, 'usage_metadata', None)
         input_tokens = int(getattr(usage, 'prompt_token_count', 0) or 0)
@@ -132,10 +278,13 @@ def generate_voiceovers(slide_texts: list[str], model: str, api_key: str | None 
         total_output_tokens += output_tokens
         total_tokens += slide_total_tokens
 
-        vo = (getattr(resp, 'text', '') or '').strip() or f"Slide {i + 1}."
+        vo = resp.text.strip()
         voiceovers.append(vo)
         preview = vo[:75] + ('...' if len(vo) > 75 else '')
         print(f'"{preview}" (tokens: in={input_tokens}, out={output_tokens}, total={slide_total_tokens})')
+
+    if attempted and len(errors) == attempted:
+        raise RuntimeError("Gemini failed for every slide. First error: " + errors[0])
 
     print()
     input_cost = input_price_per_million * (total_input_tokens / 1_000_000)
@@ -154,6 +303,20 @@ def generate_voiceovers(slide_texts: list[str], model: str, api_key: str | None 
     return voiceovers, token_summary
 
 
+def build_slide_report(analyses: list[dict], voiceovers: list[str]) -> list[dict]:
+    """Per-slide outcome: generated, skipped_empty, skipped_visual_only or failed."""
+    report = []
+    for i, (a, vo) in enumerate(zip(analyses, voiceovers), start=1):
+        if vo.strip():
+            status = STATUS_GENERATED
+        elif a['status'] in (STATUS_EMPTY, STATUS_VISUAL_ONLY):
+            status = a['status']
+        else:
+            status = STATUS_FAILED
+        report.append({'slide': i, 'status': status, 'script': vo})
+    return report
+
+
 # ── Step 3: Text → MP3 via gTTS ───────────────────────────────────────────────
 def _normalize_tts_text(text: str) -> str:
     """
@@ -170,6 +333,9 @@ def _normalize_tts_text(text: str) -> str:
     return cleaned
 
 
+MIN_SPEED, MAX_SPEED = 0.5, 2.0
+
+
 def _get_audio_speed() -> float:
     """Get playback speed for generated narration audio."""
     raw = os.environ.get('PPT_AUDIO_SPEED', '1.2').strip()
@@ -178,8 +344,8 @@ def _get_audio_speed() -> float:
     except ValueError as exc:
         raise ValueError(f"Invalid PPT_AUDIO_SPEED value: {raw!r}") from exc
 
-    if speed <= 0:
-        raise ValueError(f"PPT_AUDIO_SPEED must be > 0, got {speed}")
+    if not math.isfinite(speed) or not MIN_SPEED <= speed <= MAX_SPEED:
+        raise ValueError(f"Audio speed must be between {MIN_SPEED} and {MAX_SPEED}, got {raw!r}")
 
     return speed
 
@@ -232,15 +398,20 @@ def _apply_audio_speed(path: str, speed: float) -> None:
     os.replace(tmp_path, path)
 
 
-def generate_audio_files(voiceovers: list[str], out_dir: str) -> list[str]:
+def generate_audio_files(voiceovers: list[str], out_dir: str, language: str | None = None) -> list[str]:
     audio_speed = _get_audio_speed()
-    print(f"Step 3: Converting voiceovers to audio (gTTS, {audio_speed:.2f}x)...")
+    language = _get_language(language)
+    print(f"Step 3: Converting voiceovers to audio (gTTS, {LANGUAGES[language]}, {audio_speed:.2f}x)...")
     paths = []
     for i, text in enumerate(voiceovers):
         path = os.path.join(out_dir, f"slide_{i + 1:02d}.mp3")
+        if not text.strip():
+            print(f"  Slide {i + 1}: no script, no audio")
+            paths.append(path)  # file is never written; embedding skips it
+            continue
         print(f"  Slide {i + 1}...")
         tts_text = _normalize_tts_text(text)
-        gTTS(text=tts_text, lang='en', slow=False).save(path)
+        gTTS(text=tts_text, lang=language, slow=False).save(path)
         _apply_audio_speed(path, audio_speed)
         paths.append(path)
     print()
@@ -703,8 +874,10 @@ def main():
 
     tmp_audio = tempfile.mkdtemp()
     try:
+        analyses    = analyze_slides(input_path)
         texts       = extract_slide_texts(input_path)
         voiceovers, token_summary = generate_voiceovers(texts, llm_model)
+        report      = build_slide_report(analyses, voiceovers)
 
         print(f"{'=' * 60}")
         print("  LLM Token & Cost Summary")
@@ -724,6 +897,12 @@ def main():
 
         audio_paths = generate_audio_files(voiceovers, tmp_audio)
         embed_audio(input_path, audio_paths, output_path)
+
+        skipped = [r for r in report if r['status'] != STATUS_GENERATED]
+        if skipped:
+            print("\n  Slides without narration:")
+            for r in skipped:
+                print(f"    Slide {r['slide']}: {r['status']}")
 
         print(f"\n{'=' * 60}")
         print(f"  Done!  ->  {Path(output_path).name}")
