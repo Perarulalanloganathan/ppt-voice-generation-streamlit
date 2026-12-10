@@ -113,6 +113,14 @@ def _table_lines(shape) -> list[str]:
     return lines
 
 
+def _fmt_value(v) -> str:
+    """100.0 -> 100, so the narration does not read out a spurious decimal."""
+    try:
+        return str(int(v)) if float(v).is_integer() else str(v)
+    except (TypeError, ValueError):
+        return str(v)
+
+
 def _chart_lines(shape) -> list[str]:
     """Title, categories and series values of a native chart (best effort)."""
     lines = []
@@ -126,8 +134,8 @@ def _chart_lines(shape) -> list[str]:
             cats = [str(c) for c in plot.categories][:MAX_CHART_POINTS]
             for series in plot.series:
                 vals = list(series.values)[:MAX_CHART_POINTS]
-                pairs = ', '.join(f"{c}: {v}" for c, v in zip(cats, vals))
-                lines.append(f"Series {series.name}: {pairs}" if pairs else f"Series {series.name}")
+                pairs = ', '.join(f"{c}: {_fmt_value(v)}" for c, v in zip(cats, vals))
+                lines.append(f"Chart data, {series.name}: {pairs}" if pairs else f"Chart data, {series.name}")
     except Exception:
         # Unreadable chart data must never break the whole run.
         pass
@@ -227,6 +235,7 @@ def _build_prompt(slide_number: int, slide_text: str, language: str = 'en', has_
         "Do not start with 'This slide' or 'In this slide'.",
         "If a detail is unclear, skip it instead of guessing.",
         "Table rows are given as 'cell | cell'; read them as a table, not as symbols.",
+        "State values as given; do not add forecasts, trends, causes or comparisons that the slide does not state.",
         f"Write the narration in {LANGUAGES[language]}.",
     ]
     if has_images:
