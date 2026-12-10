@@ -193,3 +193,19 @@ def test_report_warns_on_invented_numbers(deck):
     r = g.build_slide_report(a, vos)
     assert r[0]["warnings"] and "77" in r[0]["warnings"][0]
     assert r[4]["warnings"] == []  # slide with an image is not checked
+
+
+def test_wrong_script_detected():
+    assert g.wrong_script_letters("மூன்றாவது காலாண்டு CEO", "ta") == []        # Tamil + Latin acronym is fine
+    assert g.wrong_script_letters("தலைமை দায়িত্ব வகிக்கிறார்", "ta")            # Bengali inside Tamil
+    assert g.wrong_script_letters("Revenue grew", "en") == []
+    assert g.wrong_script_letters("Revenue வளர்ந்தது", "en")                  # Tamil inside English
+    assert g.wrong_script_letters("売上は増加しました", "ja") == []
+
+
+def test_report_flags_script_drift(deck):
+    a = g.analyze_slides(deck)
+    vos = ["தலைமை দায়িত্ব", "x", "x", "x", "x", ""]
+    r = g.build_slide_report(a, vos, "ta")
+    assert any("Letters that do not belong" in w for w in r[0]["warnings"])
+    assert not any("Letters" in w for w in r[1]["warnings"])  # Latin letters are tolerated
