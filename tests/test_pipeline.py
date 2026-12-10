@@ -17,13 +17,12 @@ import generate_voice_ppt as g  # noqa: E402
 
 
 def _png(path):
-    raw = b"\x00\xff\x00\x00"
-    def chunk(t, d):
-        c = struct.pack(">I", len(d)) + t + d
-        return c + struct.pack(">I", zlib.crc32(t + d))
-    data = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
-            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
-    Path(path).write_bytes(data)
+    import random
+    from PIL import Image
+    rnd = random.Random(1)
+    im = Image.new("RGB", (120, 120))
+    im.putdata([(rnd.randrange(256), rnd.randrange(256), rnd.randrange(256)) for _ in range(120 * 120)])
+    im.save(path)  # noisy on purpose so it is larger than the icon threshold
 
 
 @pytest.fixture()
@@ -130,7 +129,10 @@ def _fake_genai(monkeypatch, replies):
             self.models = Models()
 
     genai = types.SimpleNamespace(Client=Client)
-    gtypes = types.SimpleNamespace(GenerateContentConfig=lambda **k: k)
+    gtypes = types.SimpleNamespace(
+        GenerateContentConfig=lambda **k: k,
+        Part=types.SimpleNamespace(from_bytes=lambda data, mime_type: ("IMG", mime_type, len(data))),
+    )
     monkeypatch.setattr(g, "import_module", lambda n: genai if n == "google.genai" else gtypes)
     monkeypatch.setattr(g.time, "sleep", lambda s: None)
     return calls
@@ -158,3 +160,36 @@ def test_language_in_prompt(monkeypatch):
     calls = _fake_genai(monkeypatch, lambda n: "x")
     g.generate_voiceovers(["Hello"], "m", api_key="k", language="ta")
     assert "Tamil" in calls[0]
+
+
+def test_picture_slide_is_extracted_and_sent_as_image(deck, monkeypatch):
+    a = g.analyze_slides(deck)
+    assert len(a[4]["images"]) == 1 and a[4]["images"][0][0] in ("image/png", "image/jpeg")
+    calls = _fake_genai(monkeypatch, lambda n: "A noisy square.")
+    vos, _ = g.generate_voiceovers([x["text"] for x in a], "m", api_key="k",
+                                   slide_images=[x["images"] for x in a])
+    assert vos[4] == "A noisy square."  # picture-only slide is narrated now
+    assert vos[5] == ""                 # truly empty slide still gets nothing
+    img_calls = [c for c in calls if isinstance(c, list)]
+    assert len(img_calls) == 1 and img_calls[0][0][0] == "IMG" and "attached images" in img_calls[0][-1]
+
+
+def test_order_is_kept_with_parallel_calls(monkeypatch):
+    _fake_genai(monkeypatch, lambda n: "x")
+    texts = [f"Slide text {i}" for i in range(9)]
+    vos, _ = g.generate_voiceovers(texts, "m", api_key="k")
+    assert vos == ["x"] * 9
+
+
+def test_number_grounding():
+    assert g.ungrounded_numbers("Revenue grew 12% to 1,200 units.", "Revenue 12% 1200 units") == []
+    assert g.ungrounded_numbers("Profit was 15 and sales 99.", "Profit 15") == ["99"]
+    assert g.ungrounded_numbers("Rate is 5.50 percent", "rate 5.5 %") == []
+
+
+def test_report_warns_on_invented_numbers(deck):
+    a = g.analyze_slides(deck)
+    vos = ["Revenue grew 12% to 77.", "x", "x", "x", "Image text 42", ""]
+    r = g.build_slide_report(a, vos)
+    assert r[0]["warnings"] and "77" in r[0]["warnings"][0]
+    assert r[4]["warnings"] == []  # slide with an image is not checked
