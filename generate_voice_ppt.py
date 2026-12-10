@@ -27,11 +27,13 @@ Requirements:
     Note: audio speed adjustment requires FFmpeg. This script auto-uses imageio-ffmpeg if system FFmpeg is missing.
 """
 
+import io
 import math
 import os
 import re
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 import shutil
 import subprocess
 from importlib import import_module
@@ -67,6 +69,31 @@ STATUS_VISUAL_ONLY = 'skipped_visual_only'
 STATUS_FAILED = 'failed'
 
 MAX_CHART_POINTS = 30
+MAX_IMAGES_PER_SLIDE = 3
+MIN_IMAGE_BYTES = 3000          # skip icons, bullets and logos
+MAX_IMAGE_SIDE = 1600
+MAX_WORKERS = 4
+
+
+def _prepare_image(shape):
+    """Return (mime, bytes) for a picture shape, re-encoded to PNG/JPEG, or None."""
+    try:
+        image = shape.image
+        if len(image.blob) < MIN_IMAGE_BYTES:
+            return None
+        from PIL import Image
+        with Image.open(io.BytesIO(image.blob)) as im:
+            im.load()
+            if max(im.size) > MAX_IMAGE_SIDE:
+                im.thumbnail((MAX_IMAGE_SIDE, MAX_IMAGE_SIDE))
+            fmt = 'JPEG' if im.mode in ('RGB', 'L') and image.content_type == 'image/jpeg' else 'PNG'
+            if fmt == 'PNG' and im.mode not in ('RGB', 'RGBA', 'L', 'P'):
+                im = im.convert('RGB')
+            buf = io.BytesIO()
+            im.save(buf, format=fmt)
+        return ('image/jpeg' if fmt == 'JPEG' else 'image/png', buf.getvalue())
+    except Exception:
+        return None  # EMF/WMF and other formats Pillow cannot read
 
 
 def _iter_shapes(shapes):
@@ -111,6 +138,7 @@ def analyze_slide(slide) -> dict:
     """Return the text, speaker notes and visual-content counts of one slide."""
     parts: list[str] = []
     pictures = charts = tables = 0
+    images: list[tuple[str, bytes]] = []
     for shape in _iter_shapes(slide.shapes):
         if getattr(shape, 'has_text_frame', False) and shape.has_text_frame:
             for para in shape.text_frame.paragraphs:
@@ -125,6 +153,10 @@ def analyze_slide(slide) -> dict:
             parts.extend(_chart_lines(shape))
         if shape.shape_type == MSO_SHAPE_TYPE.PICTURE:
             pictures += 1
+            if len(images) < MAX_IMAGES_PER_SLIDE:
+                prepared = _prepare_image(shape)
+                if prepared:
+                    images.append(prepared)
 
     notes = ''
     if getattr(slide, 'has_notes_slide', False) and slide.has_notes_slide:
@@ -140,7 +172,7 @@ def analyze_slide(slide) -> dict:
         status = STATUS_VISUAL_ONLY
     else:
         status = STATUS_EMPTY
-    return {'text': text, 'notes': notes, 'pictures': pictures,
+    return {'text': text, 'notes': notes, 'pictures': pictures, 'images': images,
             'charts': charts, 'tables': tables, 'status': status}
 
 
@@ -186,31 +218,38 @@ def _clean_slide_text(text: str, max_chars: int = 7000) -> str:
     return out
 
 
-def _build_prompt(slide_number: int, slide_text: str, language: str = 'en') -> str:
+def _build_prompt(slide_number: int, slide_text: str, language: str = 'en', has_images: bool = False) -> str:
+    rules = [
+        "Use only information present in the slide" + (" text and images." if has_images else " text."),
+        "Preserve important numbers, percentages, dates, and named entities exactly.",
+        "Keep to 2-4 concise sentences.",
+        "Sound natural and spoken, but do not add external facts.",
+        "Do not start with 'This slide' or 'In this slide'.",
+        "If a detail is unclear, skip it instead of guessing.",
+        "Table rows are given as 'cell | cell'; read them as a table, not as symbols.",
+        f"Write the narration in {LANGUAGES[language]}.",
+    ]
+    if has_images:
+        rules.append("The attached images are part of the slide: describe what they show, read any visible "
+                     "text or numbers exactly, and never invent details that are not visible.")
+    numbered = '\n'.join(f"{n}) {r}" for n, r in enumerate(rules, start=1))
+    body = slide_text if slide_text.strip() else "(no text on this slide; use the attached images)"
     return (
         "You are a presentation narrator for business slides.\n"
-        "Write narration that stays strictly grounded in the provided slide text.\n"
-        "Rules:\n"
-        "1) Use only information present in the slide text.\n"
-        "2) Preserve important numbers, percentages, dates, and named entities exactly.\n"
-        "3) Keep to 2-4 concise sentences.\n"
-        "4) Sound natural and spoken, but do not add external facts.\n"
-        "5) Do not start with 'This slide' or 'In this slide'.\n"
-        "6) If a detail is unclear, skip it instead of guessing.\n"
-        "7) Table rows are given as 'cell | cell'; read them as a table, not as symbols.\n"
-        f"8) Write the narration in {LANGUAGES[language]}.\n\n"
+        "Write narration that stays strictly grounded in the provided slide content.\n"
+        f"Rules:\n{numbered}\n\n"
         f"Slide number: {slide_number}\n"
-        f"Slide text:\n{slide_text}\n\n"
+        f"Slide text:\n{body}\n\n"
         "Narration:"
     )
 
 
-def _call_gemini(client, model, prompt, config, attempts: int = 3) -> Any:
+def _call_gemini(client, model, contents, config, attempts: int = 3) -> Any:
     """Call Gemini, retrying transient failures and empty replies."""
     last_exc: Exception | None = None
     for attempt in range(attempts):
         try:
-            resp = client.models.generate_content(model=model, contents=prompt, config=config)
+            resp = client.models.generate_content(model=model, contents=contents, config=config)
             if (getattr(resp, 'text', '') or '').strip():
                 return resp
             last_exc = RuntimeError("Gemini returned an empty reply")
@@ -221,13 +260,40 @@ def _call_gemini(client, model, prompt, config, attempts: int = 3) -> Any:
     raise RuntimeError(str(last_exc))
 
 
+_NUM_RE = re.compile(r'\d[\d,]*(?:\.\d+)?')
+
+
+def _numbers(text: str) -> set[str]:
+    out = set()
+    for m in _NUM_RE.findall(text):
+        n = m.replace(',', '').rstrip('.')
+        out.add(n.lstrip('0') or '0')
+        if '.' in n:
+            out.add(n.rstrip('0').rstrip('.').lstrip('0') or '0')
+    return out
+
+
+def ungrounded_numbers(script: str, source_text: str) -> list[str]:
+    """Numbers spoken in the script that do not appear in the slide text."""
+    allowed = _numbers(source_text)
+    bad = []
+    for m in _NUM_RE.findall(script):
+        n = m.replace(',', '').rstrip('.')
+        if not (_numbers(m) & allowed) and n not in bad:
+            bad.append(n)
+    return bad
+
+
 def generate_voiceovers(slide_texts: list[str], model: str, api_key: str | None = None,
-                        language: str | None = None) -> tuple[list[str], dict[str, float]]:
+                        language: str | None = None,
+                        slide_images: list[list[tuple[str, bytes]]] | None = None,
+                        slide_numbers: list[int] | None = None) -> tuple[list[str], dict[str, float]]:
     """Return one script per slide ('' when a slide has no script) plus token usage.
 
-    Slides without text are left empty and slides whose request still fails after
-    retries are left empty too; nothing is replaced by a fake 'Slide N.' script.
-    If every slide that needed a script fails, the run stops with an error.
+    Slides with neither text nor images are left empty and slides whose request still
+    fails after retries are left empty too; nothing is replaced by a fake 'Slide N.'
+    script. If every slide that needed a script fails, the run stops with an error.
+    Slides are generated in parallel (MAX_WORKERS) and returned in order.
     """
     print("Step 2: Generating voiceover scripts (Gemini)...")
     language = _get_language(language)
@@ -243,45 +309,55 @@ def generate_voiceovers(slide_texts: list[str], model: str, api_key: str | None 
 
     client = genai.Client(api_key=api_key)
     config = genai_types.GenerateContentConfig(temperature=0.2, top_p=0.9, max_output_tokens=400)
-
-    voiceovers: list[str] = []
-    errors: list[str] = []
-    attempted = 0
-    total_input_tokens = 0
-    total_output_tokens = 0
-    total_tokens = 0
+    slide_images = slide_images or [[] for _ in slide_texts]
+    numbers = slide_numbers or list(range(1, len(slide_texts) + 1))
 
     input_price_per_million = float(os.environ.get('GEMINI_INPUT_PRICE_PER_MILLION', '0.10'))
     output_price_per_million = float(os.environ.get('GEMINI_OUTPUT_PRICE_PER_MILLION', '0.40'))
 
-    for i, text in enumerate(slide_texts):
-        if not text.strip():
-            voiceovers.append('')
-            print(f"  Slide {i + 1}: no readable text, skipped")
-            continue
-
-        attempted += 1
-        print(f"  Slide {i + 1}...", end=" ", flush=True)
+    def work(i: int):
+        text, images, number = slide_texts[i], slide_images[i], numbers[i]
+        if not text.strip() and not images:
+            return i, '', None, None
+        prompt = _build_prompt(number, _clean_slide_text(text), language, has_images=bool(images))
+        if images:
+            parts = [genai_types.Part.from_bytes(data=data, mime_type=mime) for mime, data in images]
+            contents = parts + [prompt]
+        else:
+            contents = prompt
         try:
-            resp = _call_gemini(client, model, _build_prompt(i + 1, _clean_slide_text(text), language), config)
+            resp = _call_gemini(client, model, contents, config)
         except RuntimeError as exc:
-            voiceovers.append('')
-            errors.append(f"Slide {i + 1}: {exc}")
-            print(f"FAILED ({exc})")
+            return i, '', None, str(exc)
+        return i, resp.text.strip(), resp, None
+
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+        results = list(pool.map(work, range(len(slide_texts))))
+
+    voiceovers: list[str] = [''] * len(slide_texts)
+    errors: list[str] = []
+    attempted = 0
+    total_input_tokens = total_output_tokens = total_tokens = 0
+    for i, vo, resp, err in results:
+        label = f"Slide {numbers[i]}"
+        if resp is None and err is None:
+            print(f"  {label}: nothing to narrate, skipped")
             continue
-
+        attempted += 1
+        if err:
+            errors.append(f"{label}: {err}")
+            print(f"  {label}: FAILED ({err})")
+            continue
         usage = getattr(resp, 'usage_metadata', None)
-        input_tokens = int(getattr(usage, 'prompt_token_count', 0) or 0)
-        output_tokens = int(getattr(usage, 'candidates_token_count', 0) or 0)
-        slide_total_tokens = int(getattr(usage, 'total_token_count', 0) or 0) or (input_tokens + output_tokens)
-        total_input_tokens += input_tokens
-        total_output_tokens += output_tokens
-        total_tokens += slide_total_tokens
-
-        vo = resp.text.strip()
-        voiceovers.append(vo)
+        in_t = int(getattr(usage, 'prompt_token_count', 0) or 0)
+        out_t = int(getattr(usage, 'candidates_token_count', 0) or 0)
+        tot_t = int(getattr(usage, 'total_token_count', 0) or 0) or (in_t + out_t)
+        total_input_tokens += in_t
+        total_output_tokens += out_t
+        total_tokens += tot_t
+        voiceovers[i] = vo
         preview = vo[:75] + ('...' if len(vo) > 75 else '')
-        print(f'"{preview}" (tokens: in={input_tokens}, out={output_tokens}, total={slide_total_tokens})')
+        print(f'  {label}: "{preview}" (tokens: in={in_t}, out={out_t}, total={tot_t})')
 
     if attempted and len(errors) == attempted:
         raise RuntimeError("Gemini failed for every slide. First error: " + errors[0])
@@ -289,7 +365,6 @@ def generate_voiceovers(slide_texts: list[str], model: str, api_key: str | None 
     print()
     input_cost = input_price_per_million * (total_input_tokens / 1_000_000)
     output_cost = output_price_per_million * (total_output_tokens / 1_000_000)
-
     token_summary = {
         'input_tokens': float(total_input_tokens),
         'output_tokens': float(total_output_tokens),
@@ -304,16 +379,25 @@ def generate_voiceovers(slide_texts: list[str], model: str, api_key: str | None 
 
 
 def build_slide_report(analyses: list[dict], voiceovers: list[str]) -> list[dict]:
-    """Per-slide outcome: generated, skipped_empty, skipped_visual_only or failed."""
+    """Per-slide outcome: generated, skipped_empty, skipped_visual_only or failed.
+
+    ``warnings`` lists numbers in a script that are not in the slide text. They are only
+    checked for slides without images, because numbers on an image are legitimate.
+    """
     report = []
     for i, (a, vo) in enumerate(zip(analyses, voiceovers), start=1):
+        warnings = []
         if vo.strip():
             status = STATUS_GENERATED
+            if not a.get('images'):
+                bad = ungrounded_numbers(vo, a['text'])
+                if bad:
+                    warnings.append("Numbers not found on the slide: " + ', '.join(bad))
         elif a['status'] in (STATUS_EMPTY, STATUS_VISUAL_ONLY):
             status = a['status']
         else:
             status = STATUS_FAILED
-        report.append({'slide': i, 'status': status, 'script': vo})
+        report.append({'slide': i, 'status': status, 'script': vo, 'warnings': warnings})
     return report
 
 
@@ -712,15 +796,58 @@ def _add_autoplay_timing(slide, shape_id: int):
     """
     Make the media shape start automatically when the slide appears.
     python-pptx only adds a click-to-play media object, so this inserts the same
-    "play automatically" timing node that PowerPoint writes itself and keeps any
-    animations the slide already has.
+    "play automatically" timing node that PowerPoint writes itself. Animations the
+    slide already has are left untouched: their ids and references are not renumbered,
+    only the new nodes receive fresh unique ids.
     """
     sld = slide._element
     spid = str(shape_id)
+
+    timing = sld.find(f'{{{P_NS}}}timing')
+    if timing is None:
+        timing = etree.Element(f'{{{P_NS}}}timing')
+        ext = sld.find(f'{{{P_NS}}}extLst')  # schema order: ... transition, timing, extLst
+        if ext is not None:
+            ext.addprevious(timing)
+        else:
+            sld.append(timing)
+        tn_lst = etree.SubElement(timing, f'{{{P_NS}}}tnLst')
+        root_par = etree.SubElement(tn_lst, f'{{{P_NS}}}par')
+        root_ctn = etree.SubElement(root_par, f'{{{P_NS}}}cTn',
+                                    id='0', dur='indefinite', restart='never', nodeType='tmRoot')
+        etree.SubElement(root_ctn, f'{{{P_NS}}}childTnLst')
+
+    def used_ids():
+        return {int(c.get('id')) for c in timing.iter(f'{{{P_NS}}}cTn') if (c.get('id') or '0').isdigit() and c.get('id') != '0'}
+
+    def fresh_id():
+        ids = used_ids()
+        return str(max(ids, default=0) + 1)
+
+    root_ctn = timing.find(f'.//{{{P_NS}}}cTn[@nodeType="tmRoot"]')
+    root_children = root_ctn.find(f'{{{P_NS}}}childTnLst')
+    if root_ctn.get('id') in (None, '0'):
+        root_ctn.set('id', fresh_id())
+
+    main_ctn = timing.find(f'.//{{{P_NS}}}cTn[@nodeType="mainSeq"]')
+    if main_ctn is None:
+        seq = etree.Element(f'{{{P_NS}}}seq', concurrent='1', nextAc='seek')
+        main_ctn = etree.SubElement(seq, f'{{{P_NS}}}cTn', id=fresh_id(), dur='indefinite', nodeType='mainSeq')
+        etree.SubElement(main_ctn, f'{{{P_NS}}}childTnLst')
+        prev = etree.SubElement(seq, f'{{{P_NS}}}prevCondLst')
+        prev_c = etree.SubElement(prev, f'{{{P_NS}}}cond', evt='onPrev', delay='0')
+        etree.SubElement(prev_c, f'{{{P_NS}}}tgtEl').append(etree.Element(f'{{{P_NS}}}sldTgt'))
+        nxt = etree.SubElement(seq, f'{{{P_NS}}}nextCondLst')
+        nxt_c = etree.SubElement(nxt, f'{{{P_NS}}}cond', evt='onNext', delay='0')
+        etree.SubElement(nxt_c, f'{{{P_NS}}}tgtEl').append(etree.Element(f'{{{P_NS}}}sldTgt'))
+        root_children.insert(0, seq)
+    main_seq_children = main_ctn.find(f'{{{P_NS}}}childTnLst')
+    main_id = main_ctn.get('id')
+
     xml = (
         f'<p:par xmlns:p="{P_NS}"><p:cTn id="0" fill="hold">'
-        '<p:stCondLst><p:cond delay="indefinite"/>'
-        '<p:cond evt="onBegin" delay="0"><p:tn val="2"/></p:cond></p:stCondLst>'
+        f'<p:stCondLst><p:cond delay="indefinite"/>'
+        f'<p:cond evt="onBegin" delay="0"><p:tn val="{main_id}"/></p:cond></p:stCondLst>'
         '<p:childTnLst><p:par><p:cTn id="0" fill="hold"><p:stCondLst><p:cond delay="0"/></p:stCondLst>'
         '<p:childTnLst><p:par><p:cTn id="0" presetID="1" presetClass="mediacall" presetSubtype="0" '
         'fill="hold" nodeType="afterEffect"><p:stCondLst><p:cond delay="0"/></p:stCondLst>'
@@ -730,32 +857,9 @@ def _add_autoplay_timing(slide, shape_id: int):
         '</p:childTnLst></p:cTn></p:par>'
     )
     auto_par = etree.fromstring(xml)
-
-    timing = sld.find(f'{{{P_NS}}}timing')
-    if timing is None:
-        timing = etree.SubElement(sld, f'{{{P_NS}}}timing')
-        tn_lst = etree.SubElement(timing, f'{{{P_NS}}}tnLst')
-        root_par = etree.SubElement(tn_lst, f'{{{P_NS}}}par')
-        root_ctn = etree.SubElement(root_par, f'{{{P_NS}}}cTn',
-                                    id='0', dur='indefinite', restart='never', nodeType='tmRoot')
-        etree.SubElement(root_ctn, f'{{{P_NS}}}childTnLst')
-
-    root_children = timing.find(f'.//{{{P_NS}}}cTn[@nodeType="tmRoot"]/{{{P_NS}}}childTnLst')
-    main_seq_children = timing.find(f'.//{{{P_NS}}}cTn[@nodeType="mainSeq"]/{{{P_NS}}}childTnLst')
-    if main_seq_children is None:
-        seq = etree.Element(f'{{{P_NS}}}seq', concurrent='1', nextAc='seek')
-        seq_ctn = etree.SubElement(seq, f'{{{P_NS}}}cTn', id='0', dur='indefinite', nodeType='mainSeq')
-        main_seq_children = etree.SubElement(seq_ctn, f'{{{P_NS}}}childTnLst')
-        prev = etree.SubElement(seq, f'{{{P_NS}}}prevCondLst')
-        prev_c = etree.SubElement(prev, f'{{{P_NS}}}cond', evt='onPrev', delay='0')
-        etree.SubElement(prev_c, f'{{{P_NS}}}tgtEl').append(etree.Element(f'{{{P_NS}}}sldTgt'))
-        nxt = etree.SubElement(seq, f'{{{P_NS}}}nextCondLst')
-        nxt_c = etree.SubElement(nxt, f'{{{P_NS}}}cond', evt='onNext', delay='0')
-        etree.SubElement(nxt_c, f'{{{P_NS}}}tgtEl').append(etree.Element(f'{{{P_NS}}}sldTgt'))
-        root_children.insert(0, seq)
     main_seq_children.insert(0, auto_par)
 
-    # The media node must exist for the target shape and have a unique id.
+    # The media node must exist for the target shape.
     for node in timing.iter(f'{{{P_NS}}}video', f'{{{P_NS}}}audio'):
         tgt = node.find(f'.//{{{P_NS}}}spTgt')
         if tgt is not None and tgt.get('spid') == spid:
@@ -769,9 +873,10 @@ def _add_autoplay_timing(slide, shape_id: int):
         tgt_el = etree.SubElement(cmedia, f'{{{P_NS}}}tgtEl')
         etree.SubElement(tgt_el, f'{{{P_NS}}}spTgt', spid=spid)
 
-    # Renumber every timing node so ids are unique (document order).
-    for new_id, ctn in enumerate(timing.iter(f'{{{P_NS}}}cTn'), start=1):
-        ctn.set('id', str(new_id))
+    # Give every new node (id="0") a unique id; existing ids stay as they were.
+    for ctn in timing.iter(f'{{{P_NS}}}cTn'):
+        if ctn.get('id') == '0':
+            ctn.set('id', fresh_id())
 
 
 def embed_audio_with_python_pptx(pptx_path: str, audio_paths: list[str], output_path: str):
@@ -876,7 +981,8 @@ def main():
     try:
         analyses    = analyze_slides(input_path)
         texts       = extract_slide_texts(input_path)
-        voiceovers, token_summary = generate_voiceovers(texts, llm_model)
+        voiceovers, token_summary = generate_voiceovers(
+            texts, llm_model, slide_images=[a['images'] for a in analyses])
         report      = build_slide_report(analyses, voiceovers)
 
         print(f"{'=' * 60}")
