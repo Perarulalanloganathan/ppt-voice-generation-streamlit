@@ -73,7 +73,7 @@ def test_text_notes_tables_groups_charts_are_extracted(deck):
     assert "Q3 revenue grew 12%" in a[0]["text"] and "Speaker notes: Mention the new region" in a[0]["text"]
     assert "Region | Sales" in a[1]["text"] and "India | 420" in a[1]["text"]
     assert "Grouped CEO" in a[2]["text"] and "Nested CFO" in a[2]["text"]
-    assert "Revenue" in a[3]["text"] and "FY25: 120" in a[3]["text"]
+    assert "Chart data, Revenue: FY24: 100, FY25: 120" in a[3]["text"]  # 100.0 is shown as 100
 
 
 def test_statuses(deck):
