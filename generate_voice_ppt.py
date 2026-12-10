@@ -33,6 +33,7 @@ import os
 import re
 import sys
 import time
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 import shutil
 import subprocess
@@ -387,11 +388,37 @@ def generate_voiceovers(slide_texts: list[str], model: str, api_key: str | None 
     return voiceovers, token_summary
 
 
-def build_slide_report(analyses: list[dict], voiceovers: list[str]) -> list[dict]:
+# Scripts expected for each language; Latin letters are always tolerated (names, acronyms).
+_SCRIPTS = {
+    'en': {'LATIN'}, 'es': {'LATIN'}, 'fr': {'LATIN'}, 'de': {'LATIN'}, 'pt': {'LATIN'},
+    'hi': {'DEVANAGARI'}, 'ta': {'TAMIL'}, 'te': {'TELUGU'}, 'ar': {'ARABIC'},
+    'ja': {'CJK', 'HIRAGANA', 'KATAKANA'}, 'ko': {'HANGUL', 'CJK'}, 'zh-CN': {'CJK'},
+}
+
+
+def wrong_script_letters(script: str, language: str) -> list[str]:
+    """Letters from a writing system that does not belong in the chosen language.
+
+    Small models sometimes drift into another script mid-sentence (for example a
+    Bengali word inside a Tamil script); the text-to-speech would then mispronounce it.
+    """
+    allowed = _SCRIPTS.get(language, {'LATIN'}) | {'LATIN'}
+    bad: list[str] = []
+    for ch in script:
+        if not ch.isalpha():
+            continue
+        script_name = unicodedata.name(ch, '').split(' ')[0]
+        if script_name not in allowed and ch not in bad:
+            bad.append(ch)
+    return bad
+
+
+def build_slide_report(analyses: list[dict], voiceovers: list[str], language: str | None = None) -> list[dict]:
     """Per-slide outcome: generated, skipped_empty, skipped_visual_only or failed.
 
-    ``warnings`` lists numbers in a script that are not in the slide text. They are only
-    checked for slides without images, because numbers on an image are legitimate.
+    ``warnings`` lists numbers in a script that are not in the slide text (only checked
+    for slides without images, because numbers on an image are legitimate) and, when a
+    language is given, letters from a writing system that does not belong in it.
     """
     report = []
     for i, (a, vo) in enumerate(zip(analyses, voiceovers), start=1):
@@ -406,6 +433,10 @@ def build_slide_report(analyses: list[dict], voiceovers: list[str]) -> list[dict
             status = a['status']
         else:
             status = STATUS_FAILED
+        if vo.strip() and language:
+            odd = wrong_script_letters(vo, language)
+            if odd:
+                warnings.append(f"Letters that do not belong in {LANGUAGES[language]}: {' '.join(odd)}")
         report.append({'slide': i, 'status': status, 'script': vo, 'warnings': warnings})
     return report
 

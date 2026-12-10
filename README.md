@@ -63,6 +63,7 @@ You can also paste a Gemini API key into the app's settings panel instead of usi
 ## Limitations
 
 - Narration comes from slide text, table cells, chart data, speaker notes and pictures (up to three per slide, icons skipped). Picture descriptions are written by a language model, so review them: that is what the review step is for.
+- Non-English narration depends on the Gemini model. Smaller models can drift into another writing system or mix English words into a sentence; the review step flags letters that do not belong to the chosen language, but read the script (or use a stronger model) before relying on it.
 - The number check only flags digits that are not in the slide text. It cannot judge whether a sentence is right, and it is not applied to slides with pictures.
 - A slide with nothing to narrate, or one that Gemini cannot narrate after retries, is left silent and listed for you to fill in. If every slide fails the run stops with an error.
 - Charts that are pasted as pictures are read as pictures; native charts are read from their data.

@@ -128,7 +128,7 @@ def _render_review(job: dict, model: str, api_key: str | None) -> list[str]:
     rev = job.setdefault("rev", [0] * len(job["scripts"]))
     keys = [f"script_{job['id']}_{i}_{rev[i]}" for i in range(len(job["scripts"]))]
     current = [st.session_state.get(k, job["scripts"][i]) for i, k in enumerate(keys)]
-    report = g.build_slide_report(job["analyses"], current)
+    report = g.build_slide_report(job["analyses"], current, job["language"])
 
     for i, r in enumerate(report):
         a = job["analyses"][i]
@@ -138,7 +138,7 @@ def _render_review(job: dict, model: str, api_key: str | None) -> list[str]:
             st.text_area("Script", value=job["scripts"][i], key=keys[i], height=140,
                          label_visibility="collapsed")
             for w in r["warnings"]:
-                st.warning(w + ". Edit the script if it should not say this.")
+                st.warning(w + ". Edit the script if this is wrong.")
             if a["images"]:
                 st.caption(f"{len(a['images'])} picture(s) on this slide were read by Gemini.")
             if st.button("Write this slide again", key=f"regen_{job['id']}_{i}_{rev[i]}"):
@@ -208,7 +208,7 @@ def main() -> None:
         "Edit any script, fill in a skipped slide, or rewrite one; nothing is final until you build."
     )
     scripts = _render_review(job, model, api_key)
-    report = g.build_slide_report(job["analyses"], scripts)
+    report = g.build_slide_report(job["analyses"], scripts, job["language"])
     narrated = sum(1 for r in report if r["status"] == g.STATUS_GENERATED)
 
     if st.button("Build narrated PPT", type="primary", use_container_width=True):
